@@ -1,3 +1,3 @@
-cmake -A Win32 -B build86 -DXINPUT_STATIC_SDL=OFF
-cmake --build build86 --config Release
+cmake -S . -B build -A Win32
+cmake --build build --config Release
 pause

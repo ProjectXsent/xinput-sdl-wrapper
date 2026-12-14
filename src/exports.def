@@ -1,0 +1,6 @@
+LIBRARY xinput1_3
+EXPORTS
+    XInputGetState=Proxy_GetState               @2
+    XInputSetState=Proxy_SetState               @3
+    XInputGetCapabilities=Proxy_GetCapabilities @4
+    XInputEnable=Proxy_Enable                   @5

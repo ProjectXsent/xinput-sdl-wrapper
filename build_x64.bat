@@ -1,3 +1,3 @@
-cmake -A x64 -B build -DXINPUT_STATIC_SDL=OFF
+cmake -S . -B build -A x64
 cmake --build build --config Release
 pause
