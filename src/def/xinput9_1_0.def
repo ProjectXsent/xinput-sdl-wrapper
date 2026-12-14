@@ -1,6 +1,0 @@
-LIBRARY xinput9_1_0
-EXPORTS
-    XInputGetState
-    XInputSetState
-    XInputGetCapabilities
-    XInputGetDSoundAudioDeviceGuids
