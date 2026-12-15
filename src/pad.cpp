@@ -14,6 +14,10 @@ struct Slot {
     WORD           low = 0, high = 0;
     bool           rumbleDirty = false;
     Uint64         rumbleSent = 0;      // worker thread only
+    DWORD          inputKey = 0;        // worker thread only: last input written to the log
+    Uint64         rumbleLogged = 0;    // worker thread only
+    bool           rumbleOn = false;    // worker thread only
+    bool           rumbleFailed = false;
 };
 
 Slot g_slots[XUSER_MAX_COUNT];
@@ -33,8 +37,16 @@ void Open(SDL_JoystickID id)
         s.pad = SDL_OpenGamepad(id);
         if (!s.pad) { Log("Open failed: %s", SDL_GetError()); return; }
         s.id = id;
-        Log("Slot %lu: %s (%04x:%04x)", i, SDL_GetGamepadName(s.pad),
-            SDL_GetGamepadVendor(s.pad), SDL_GetGamepadProduct(s.pad));
+        Log("Slot %lu: %s (%04x:%04x) type=%s path=%s", i, SDL_GetGamepadName(s.pad),
+            SDL_GetGamepadVendor(s.pad), SDL_GetGamepadProduct(s.pad),
+            SDL_GetGamepadStringForType(SDL_GetGamepadType(s.pad)),
+            SDL_GetGamepadPath(s.pad) ? SDL_GetGamepadPath(s.pad) : "(none)");
+        if (char* mapping = SDL_GetGamepadMapping(s.pad)) {
+            Log("Slot %lu mapping: %s", i, mapping);
+            SDL_free(mapping);
+        }
+        s.inputKey = 0;
+        s.rumbleOn = s.rumbleFailed = false;
         AcquireSRWLockExclusive(&g_lock);
         s.connected = true;
         s.vidPid = MAKELONG(SDL_GetGamepadVendor(s.pad), SDL_GetGamepadProduct(s.pad));
@@ -96,6 +108,14 @@ XINPUT_GAMEPAD Read(SDL_Gamepad* p)
     return g;
 }
 
+void SDLCALL SdlMessage(void*, int category, SDL_LogPriority priority, const char* message)
+{
+    static const char* const levels[] = { "?", "trace", "verbose", "debug", "info", "warn",
+                                          "error", "critical" };
+    const int p = (int)priority;
+    Log("SDL %s (category %d): %s", p > 0 && p < 8 ? levels[p] : "?", category, message);
+}
+
 DWORD WINAPI Worker(LPVOID)
 {
     g_sdlThread = GetCurrentThreadId();
@@ -105,6 +125,21 @@ DWORD WINAPI Worker(LPVOID)
     SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT, "0");
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS4, "1");
     SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5, "1");
+
+    SDL_SetLogOutputFunction(SdlMessage, nullptr);
+    if (g_logLevel >= LOG_TRACE) {
+        SDL_SetLogPriorities(SDL_LOG_PRIORITY_TRACE);
+    } else if (g_logLevel == LOG_DEBUG) {
+        SDL_SetLogPriorities(SDL_LOG_PRIORITY_WARN);
+        SDL_SetLogPriority(SDL_LOG_CATEGORY_INPUT, SDL_LOG_PRIORITY_DEBUG);
+    } else if (g_logLevel == LOG_INFO) {
+        SDL_SetLogPriorities(SDL_LOG_PRIORITY_WARN);
+    } else {
+        SDL_SetLogPriorities(SDL_LOG_PRIORITY_ERROR);
+    }
+    const int version = SDL_GetVersion();
+    Log("SDL %d.%d.%d", SDL_VERSIONNUM_MAJOR(version), SDL_VERSIONNUM_MINOR(version),
+        SDL_VERSIONNUM_MICRO(version));
 
     if (!SDL_Init(SDL_INIT_GAMEPAD)) {
         Log("SDL_Init failed: %s", SDL_GetError());
@@ -116,7 +151,11 @@ DWORD WINAPI Worker(LPVOID)
     wchar_t wdb[MAX_PATH];
     swprintf(wdb, MAX_PATH, L"%lsgamecontrollerdb.txt", g_dir);
     if (WideCharToMultiByte(CP_UTF8, 0, wdb, -1, db, sizeof(db), nullptr, nullptr))
-        SDL_AddGamepadMappingsFromFile(db);   // optional file
+    {
+        const int added = SDL_AddGamepadMappingsFromFile(db);   // optional file
+        if (added >= 0) Log("gamecontrollerdb.txt: %d mapping(s) added", added);
+        else            Log("gamecontrollerdb.txt not loaded: %s", SDL_GetError());
+    }
 
     int count = 0;
     if (SDL_JoystickID* ids = SDL_GetGamepads(&count)) {
@@ -131,6 +170,9 @@ DWORD WINAPI Worker(LPVOID)
         while (SDL_PollEvent(&e)) {
             if (e.type == SDL_EVENT_GAMEPAD_ADDED) Open(e.gdevice.which);
             else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) Close(e.gdevice.which);
+            else if (e.type == SDL_EVENT_JOYSTICK_ADDED && !SDL_IsGamepad(e.jdevice.which))
+                Log("Joystick '%s' has no gamepad mapping, ignored",
+                    SDL_GetJoystickNameForID(e.jdevice.which));
         }
 
         const bool enabled = g_enabled.load();
@@ -138,6 +180,7 @@ DWORD WINAPI Worker(LPVOID)
         for (auto& s : g_slots) {
             if (!s.pad) continue;
             const XINPUT_GAMEPAD g = Read(s.pad);
+            LogGamepad("SDL input", (DWORD)(&s - g_slots), g, s.inputKey);
             AcquireSRWLockExclusive(&g_lock);
             if (memcmp(&g, &s.state.Gamepad, sizeof(g)) != 0) {
                 s.state.Gamepad = g;
@@ -151,12 +194,23 @@ DWORD WINAPI Worker(LPVOID)
 
             // XInput rumble lasts until changed; SDL's expires, so refresh it.
             if (send) {
-                SDL_RumbleGamepad(s.pad, low, high, 1000);
+                const bool ok = SDL_RumbleGamepad(s.pad, low, high, 1000);
                 s.rumbleSent = now;
+                // Starts, stops and the first failure always; level changes at most 10 a second.
+                const bool on = low || high;
+                if (g_logLevel >= LOG_DEBUG && (on || s.rumbleOn || !ok) &&   // not the idle "still off"
+                    (on != s.rumbleOn || (!ok && !s.rumbleFailed) || now - s.rumbleLogged >= 100)) {
+                    Log("Rumble slot %lu: low=%u high=%u -> %s%s", (DWORD)(&s - g_slots), low, high,
+                        ok ? "ok" : "failed: ", ok ? "" : SDL_GetError());
+                    s.rumbleLogged = now;
+                    s.rumbleOn = on;
+                    s.rumbleFailed = !ok;
+                }
             }
         }
 
         if (first) { SetEvent(g_ready); first = false; }
+        Proxy_Tick();
         SDL_Delay(2);
     }
 }
